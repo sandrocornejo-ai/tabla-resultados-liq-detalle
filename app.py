@@ -119,6 +119,12 @@ def leer_horas_semanales(fuente) -> dict:
     return {(e, c): hs for e, c, hs in zip(h["empleado"], h["contrato"], h["horasSema"])}
 
 
+def clave_contrato(empleado, contrato) -> str:
+    """Clave normalizada empleado|contrato para la jornada ingresada a mano."""
+    c = "" if contrato is None or pd.isna(contrato) else int(contrato)
+    return f"{str(empleado).strip().upper()}|{c}"
+
+
 def jornada(horas):
     """'C' si las horas semanales son mayores a 30, si no 'P'. Vacío si no hay dato."""
     if horas is None or pd.isna(horas):
@@ -225,6 +231,12 @@ if archivo is not None and archivo_horas is not None:
         st.session_state["reemplazos"] = {}
     reemplazos = st.session_state["reemplazos"]
 
+    id_horas = f"{id_archivo}|{archivo_horas.name}-{archivo_horas.size}"
+    if st.session_state.get("horas_actual") != id_horas:
+        st.session_state["horas_actual"] = id_horas
+        st.session_state["jornadas_manual"] = {}
+    jornadas_manual = st.session_state["jornadas_manual"]
+
     no_permitidos = detectar_no_permitidos(entrada)
     pendientes = [c for c in no_permitidos.index if c not in reemplazos]
 
@@ -266,6 +278,16 @@ if archivo is not None and archivo_horas is not None:
         st.error(f"No se pudo procesar el archivo: {e}")
         st.stop()
 
+    # Contratos que no vienen en Horas semanales (antes de aplicar la jornada manual)
+    sin_horas = (salida[salida["Jornada"].isna()]
+                 .drop_duplicates(["Id empleado", "Número de contrato"])
+                 [["Id empleado", "Número de contrato"]].reset_index(drop=True))
+    if jornadas_manual:
+        manual = pd.Series([jornadas_manual.get(clave_contrato(e, c)) for e, c in
+                            zip(salida["Id empleado"], salida["Número de contrato"])],
+                           index=salida.index)
+        salida["Jornada"] = salida["Jornada"].fillna(manual)
+
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Filas leídas", len(entrada))
     c2.metric("Filas generadas", len(salida))
@@ -276,12 +298,31 @@ if archivo is not None and archivo_horas is not None:
     j1, j2, j3 = st.columns(3)
     j1.metric("Contratos jornada C", int((contratos["Jornada"] == "C").sum()))
     j2.metric("Contratos jornada P", int((contratos["Jornada"] == "P").sum()))
-    sin_horas = contratos[contratos["Jornada"].isna()]
-    j3.metric("Sin horas semanales", len(sin_horas))
+    pendientes_jornada = int(contratos["Jornada"].isna().sum())
+    j3.metric("Sin jornada", pendientes_jornada)
     if len(sin_horas):
-        st.warning("Estos empleados/contratos no están en el archivo de Horas semanales; "
-                   "su Jornada queda en blanco:")
-        st.dataframe(sin_horas[["Id empleado", "Número de contrato"]], hide_index=True)
+        if pendientes_jornada:
+            st.warning("Estos empleados/contratos no están en el archivo de Horas semanales; "
+                       "su Jornada queda en blanco. Ingrésala (C o P) y presiona "
+                       "**Aplicar todos los cambios**:")
+        else:
+            st.success("Se ingresó la Jornada de todos los contratos que no estaban en Horas semanales.")
+        tabla = sin_horas.copy()
+        tabla["Jornada"] = [jornadas_manual.get(clave_contrato(e, c)) for e, c in
+                            zip(tabla["Id empleado"], tabla["Número de contrato"])]
+        editada = st.data_editor(
+            tabla, hide_index=True, key="editor_jornada",
+            disabled=["Id empleado", "Número de contrato"],
+            column_config={"Jornada": st.column_config.SelectboxColumn(
+                "Jornada", options=["C", "P"], help="C: más de 30 hrs, P: 30 hrs o menos")},
+        )
+        if st.button("Aplicar todos los cambios", key="aplicar_jornadas"):
+            st.session_state["jornadas_manual"] = {
+                clave_contrato(e, c): j
+                for e, c, j in zip(editada["Id empleado"], editada["Número de contrato"], editada["Jornada"])
+                if j in ("C", "P")
+            }
+            st.rerun()
 
     excluidas = len(entrada) - len(salida)
     if excluidas:
