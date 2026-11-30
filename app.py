@@ -10,6 +10,8 @@ from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 import pandas as pd
 import streamlit as st
 
+from validacion import validar_archivos
+
 # ─────────────────────────── Lógica de transformación ───────────────────────────
 
 CONCEPTOS_EXCLUIDOS = {"variables_empleado"}
@@ -58,7 +60,7 @@ COLUMNAS_SALIDA = [
 COLUMNAS_REQUERIDAS = [
     "fechaProc", "empleado", "contrato", "concepto", "monto", "baseCalc",
     "institucion", "parcial1", "parcial2", "parcial3", "parcial4", "parcial5",
-    "parcial7", "parcial8", "fechaAplic", "empresa", "montoInit", "fase_id",
+    "parcial7", "parcial8", "fechaAplic", "empresa", "montoInit", "fase_id", "datoAdic",
 ]
 
 
@@ -102,34 +104,10 @@ def tasa(v):
     return v
 
 
-def leer_horas_semanales(fuente) -> dict:
-    """Lee 'Horas semanales' y devuelve {(empleado, contrato): horasSema}."""
-    crudo = pd.read_excel(fuente, header=None)
-    filas = crudo.index[crudo.apply(
-        lambda r: r.astype(str).str.strip().eq("horasSema").any(), axis=1)]
-    if len(filas) == 0:
-        raise ValueError("No se encontró la columna 'horasSema' en el archivo de Horas semanales.")
-    if hasattr(fuente, "seek"):
-        fuente.seek(0)
-    h = pd.read_excel(fuente, header=filas[0])
-    h.columns = [str(c).strip() for c in h.columns]
-    h["empleado"] = h["empleado"].astype(str).str.strip().str.upper()
-    h["contrato"] = pd.to_numeric(h["contrato"], errors="coerce")
-    h["horasSema"] = pd.to_numeric(h["horasSema"], errors="coerce")
-    return {(e, c): hs for e, c, hs in zip(h["empleado"], h["contrato"], h["horasSema"])}
-
-
 def clave_contrato(empleado, contrato) -> str:
     """Clave normalizada empleado|contrato para la jornada ingresada a mano."""
     c = "" if contrato is None or pd.isna(contrato) else int(contrato)
     return f"{str(empleado).strip().upper()}|{c}"
-
-
-def jornada(horas):
-    """'C' si las horas semanales son mayores a 30, si no 'P'. Vacío si no hay dato."""
-    if horas is None or pd.isna(horas):
-        return None
-    return "C" if horas > 30 else "P"
 
 
 def dias_trabajados_por_contrato(df: pd.DataFrame) -> dict:
@@ -141,10 +119,21 @@ def dias_trabajados_por_contrato(df: pd.DataFrame) -> dict:
     return out
 
 
-def transformar(df: pd.DataFrame, horas: dict | None = None) -> pd.DataFrame:
-    horas = horas or {}
+def jornada_por_contrato(df: pd.DataFrame) -> dict:
+    """Jornada (C/P) desde datoAdic del concepto impuesto, por (empleado, contrato, fechaProc)."""
+    out = {}
+    imp = df[df["concepto"] == "impuesto"]
+    for e, c, f, j in zip(imp["empleado"], imp["contrato"], imp["fechaProc"], imp["datoAdic"]):
+        j = str(j).strip().upper() if isinstance(j, str) else None
+        if j in ("C", "P"):
+            out[(e, c, f)] = j
+    return out
+
+
+def transformar(df: pd.DataFrame) -> pd.DataFrame:
     df = df[~df["concepto"].isin(CONCEPTOS_EXCLUIDOS)].copy()
     dias_trab = dias_trabajados_por_contrato(df)
+    jornadas = jornada_por_contrato(df)
     filas = []
     for _, r in df.iterrows():
         clave = (r["empleado"], r["contrato"], r["fechaProc"])
@@ -165,8 +154,8 @@ def transformar(df: pd.DataFrame, horas: dict | None = None) -> pd.DataFrame:
             "Total de rebajas por LLSS": num(r["parcial2"]) if es_impuesto else 0,
             "Rentas no gravadas": num(r["parcial3"]) if es_impuesto else 0,
             "Rebaja por zona extrema": 0,
-            "Jornada": jornada(horas.get(
-                (str(r["empleado"]).strip().upper(), pd.to_numeric(r["contrato"], errors="coerce")))),
+            # Jornada: datoAdic del concepto impuesto del mismo empleado/contrato/período
+            "Jornada": jornadas.get(clave),
             "Días de vacaciones": 0,
             "Monto Init": num(r["montoInit"]),
             "Fase": num(r["fase_id"], 1),
@@ -207,33 +196,30 @@ h1, h2, h3 { color: #1565C0; }
 """, unsafe_allow_html=True)
 
 st.title("Tabla de Resultados → Liquidaciones Detalle")
-st.caption("Carga la Tabla de Resultados de Rex+ y el archivo de Horas semanales, y descarga el archivo de carga de liquidaciones.")
+st.caption("Carga una o más Tablas de Resultados de Rex+ (de una misma empresa) y descarga el archivo de carga de liquidaciones. La Jornada se toma de datoAdic del concepto impuesto.")
 
-col_a, col_b = st.columns(2)
-archivo = col_a.file_uploader("1. Tabla de Resultados (.xlsx)", type=["xlsx", "xls"])
-archivo_horas = col_b.file_uploader("2. Horas semanales (.xlsx)", type=["xlsx", "xls"])
+archivos = st.file_uploader("Tablas de Resultados (.xlsx) — puedes subir varias",
+                            type=["xlsx", "xls"], accept_multiple_files=True)
 
-if archivo is not None and archivo_horas is None:
-    st.warning("Falta cargar el archivo de Horas semanales para definir la Jornada (C > 30 hrs, P ≤ 30 hrs).")
-
-if archivo is not None and archivo_horas is not None:
-    try:
-        entrada = leer_tabla_resultados(archivo.getvalue())
-        horas = leer_horas_semanales(io.BytesIO(archivo_horas.getvalue()))
-    except Exception as e:
-        st.error(f"No se pudo procesar el archivo: {e}")
+if archivos:
+    # ── Validación de carga múltiple (misma empresa, sin períodos repetidos) ──
+    entrada, errores = validar_archivos(archivos, leer_tabla_resultados)
+    if errores:
+        for e in errores:
+            st.error(e)
+        st.error("No se procesó ningún archivo. Corrige la carga y vuelve a intentarlo.")
         st.stop()
+    st.success(f"{len(archivos)} archivo(s) validados — empresa {entrada['empresa'].iloc[0]}.")
 
     # ── Validación de conceptos no permitidos ──
-    id_archivo = f"{archivo.name}-{archivo.size}"
+    id_archivo = "|".join(sorted(f"{a.name}-{a.size}" for a in archivos))
     if st.session_state.get("archivo_actual") != id_archivo:
         st.session_state["archivo_actual"] = id_archivo
         st.session_state["reemplazos"] = {}
     reemplazos = st.session_state["reemplazos"]
 
-    id_horas = f"{id_archivo}|{archivo_horas.name}-{archivo_horas.size}"
-    if st.session_state.get("horas_actual") != id_horas:
-        st.session_state["horas_actual"] = id_horas
+    if st.session_state.get("jornada_actual") != id_archivo:
+        st.session_state["jornada_actual"] = id_archivo
         st.session_state["jornadas_manual"] = {}
     jornadas_manual = st.session_state["jornadas_manual"]
 
@@ -273,13 +259,13 @@ if archivo is not None and archivo_horas is not None:
                 c_4.markdown(f"✅ → `{reemplazos[concepto]}`")
 
     try:
-        salida = transformar(aplicar_reemplazos(entrada, reemplazos), horas)
+        salida = transformar(aplicar_reemplazos(entrada, reemplazos))
     except Exception as e:
         st.error(f"No se pudo procesar el archivo: {e}")
         st.stop()
 
-    # Contratos que no vienen en Horas semanales (antes de aplicar la jornada manual)
-    sin_horas = (salida[salida["Jornada"].isna()]
+    # Contratos sin Jornada (antes de aplicar la jornada manual)
+    sin_jornada = (salida[salida["Jornada"].isna()]
                  .drop_duplicates(["Id empleado", "Número de contrato"])
                  [["Id empleado", "Número de contrato"]].reset_index(drop=True))
     if jornadas_manual:
@@ -300,14 +286,14 @@ if archivo is not None and archivo_horas is not None:
     j2.metric("Contratos jornada P", int((contratos["Jornada"] == "P").sum()))
     pendientes_jornada = int(contratos["Jornada"].isna().sum())
     j3.metric("Sin jornada", pendientes_jornada)
-    if len(sin_horas):
+    if len(sin_jornada):
         if pendientes_jornada:
-            st.warning("Estos empleados/contratos no están en el archivo de Horas semanales; "
+            st.warning("Estos empleados/contratos no traen Jornada (datoAdic del impuesto); "
                        "su Jornada queda en blanco. Ingrésala (C o P) y presiona "
                        "**Aplicar todos los cambios**:")
         else:
-            st.success("Se ingresó la Jornada de todos los contratos que no estaban en Horas semanales.")
-        tabla = sin_horas.copy()
+            st.success("Se ingresó la Jornada de todos los contratos que no la traían.")
+        tabla = sin_jornada.copy()
         tabla["Jornada"] = [jornadas_manual.get(clave_contrato(e, c)) for e, c in
                             zip(tabla["Id empleado"], tabla["Número de contrato"])]
         editada = st.data_editor(
@@ -339,7 +325,8 @@ if archivo is not None and archivo_horas is not None:
         st.warning("La descarga está bloqueada hasta reemplazar todos los conceptos no permitidos: "
                    + ", ".join(pendientes))
     else:
-        periodo = "_".join(sorted(salida["Fecha de proceso"].astype(str).unique()))
+        periodos = sorted(salida["Fecha de proceso"].astype(str).unique())
+        periodo = periodos[0] if len(periodos) == 1 else f"{periodos[0]}_a_{periodos[-1]}"
         st.download_button(
             "⬇️ Descargar archivo de carga",
             data=a_excel(salida),
